@@ -1,0 +1,22 @@
+#! /bin/bash
+exe=$1
+ulimit -s unlimited
+cat > plantilla.bash <<EOF
+#!/bin/bash
+#SBATCH -J $3
+#SBATCH -N $4
+#SBATCH -p batch
+#SBATCH --tasks-per-node=$5
+#SBATCH -o $3.out
+#SBATCH -D ./
+##########################################################
+cd $2/WRFV3/run
+srun --mpi=none $1 & 
+EOF
+chmod +x plantilla.bash
+./plantilla.bash
+##$* &
+prefix=${exe/.exe}
+ps aux > kk.txt
+#test -f ${prefix}.pid || echo "$!" > ${prefix}.pid
+test -f ${prefix}.pid || echo "${SLURM_JOB_ID}" > ${prefix}.pid

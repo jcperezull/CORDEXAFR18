@@ -1,0 +1,324 @@
+#! /bin/bash
+#
+# wrf4g_monitor
+#
+# JC: 20251125  This file was changed to account for io_formats in directory.
+# There are some options in WRF that write output and/or restart files splitted 
+# in such way that each computational node writes its own file. So the output is 
+# a directory with all these chunks and the information to reconstruct the output file
+# Some functions have been rewritten: all_but_last, clean_while_running and clean_all.
+# Furthermore some instructions have been added to read from the namelist file the format of
+# the output and restart files. Original functions can be reached in the wrf4g_monitor_20251152 file
+
+wrf_pid=$1
+log_file_wrf=$2
+#
+#  Load configuration files
+#
+source ${ROOTDIR}/lib/bash/wrf_util.sh
+source ${ROOTDIR}/lib/bash/wrf4g_exit_codes.sh
+source ${ROOTDIR}/resources.wrf4g                               || exit ${ERROR_MISSING_WRF4GCNF}
+suf=$RANDOM # This is a fix to solve the problem with source.
+sed -e 's/\ *=\ */=/' ${ROOTDIR}/experiment.wrf4g > source.$suf || exit ${ERROR_MISSING_WRFINPUT}
+source source.$suf && rm source.$suf
+sed -e 's/\ *=\ */=/' namelist.input | grep "=" | grep io_form | cut -f1 -d"," > source.$suf || exit ${ERROR_MISSING_WRFINPUT}
+source source.$suf && rm source.$suf
+
+
+file_patterns="wrfout wrfrst wrfrain wrfxtrm wrf24hc wrfaux wrfcdx wrfpress wrfzsoil"
+wait_s=60
+
+## JC  reformat the chunk_restart_date to create avoid_file
+iso="${chunk_restart_date//-/}"
+iso="${iso/_/T}"
+iso="${iso//:/}Z"
+avoid_file="wrfrst_d01_${iso/}.nc"
+avoid_file="wrfrst_d01_${chunk_restart_date}"
+
+function time_debug(){
+  debugmsg="$1"
+  echo "$(date '+[%Y-%-m-%d %H:%M:%S]') ${debugmsg}"
+}
+
+
+function filetype(){
+  thefile=$1
+  case ${thefile:3:3} in
+    out) echo "out" ;;
+    rst) echo "rst" ;;
+    rai|xtr|24h|aux|cdx|pre|zso) echo "out" ;; # JCP Added files for cordex
+  esac
+}
+
+function current_date(){
+  tail -100000 ${log_file_wrf} | grep "Timing for main: time" | sort -r | head -1 | awk '{print $5}'
+}
+
+#######################################
+#  Extracts date from filename acceptin also the syntax when nocolons=1 is used in the namelist.input
+#######################################
+function filedate(){
+  thefile=$1
+  timestamp=$(echo "${thefile}" \
+    | grep -o '[0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}_[0-9]\{2\}[:_][0-9]\{2\}[:_][0-9]\{2\}' \
+    | sed 's/_/:/2; s/_/:/2') # If formatted as "_" converts to ":"
+  echo "$timestamp"
+}
+
+
+########################################
+# Helper: detect split-mode per pattern
+########################################
+# A pattern is in "split mode" if the variable split${patt} is set to "true".
+#   export splitwrfout=true
+#   export splitwrfxtrm=true
+function is_split_mode() {
+  local patt="$1"
+  local var_name="split${patt}"
+
+  # Indirect expansion: reads value of variable whose name is in $var_name
+  local value="${!var_name}"
+
+  [[ "$value" == "true" ]]
+}
+
+
+########################################
+# all_but_last
+########################################
+function all_but_last() {
+  local pattern=$1
+  local mode=${2:-files}   # "files" or "dirs"
+
+  local list
+  if [[ "$mode" == "dirs" ]]; then
+    # List matching directories
+    list=$(ls -d ${pattern}*/ 2>/dev/null | sort)
+  else
+    # List matching files
+    list=$(ls ${pattern}* 2>/dev/null | sort)
+  fi
+
+  # If no match, exit quietly
+  [[ -z "$list" ]] && return
+
+  local nfiles
+  nfiles=$(printf '%s\n' $list | wc -l)
+
+  if (( nfiles > 1 )); then
+    printf '%s\n' $list | head -n $((nfiles - 1))
+  fi
+}
+
+
+########################################
+# clean_while_running
+########################################
+function clean_while_running(){
+  for patt in ${file_patterns}; do
+
+    # --- Split-mode patterns: work with directories and recursive upload ---
+    if is_split_mode "$patt"; then
+      # Extract domains from directory names
+      domains=$(ls -d ${patt}_* 2>/dev/null \
+                  | sort \
+                  | awk -F_ '{print $2}' \
+                  | grep '^d' \
+                  | sort -r \
+                  | uniq)
+
+      for dom in ${domains}; do
+        # Get all but the last directory for this pattern/domain
+        for dir in $(all_but_last ${patt}_${dom} dirs); do
+          edate='NODATE'
+          dir=${dir%/}  # Remove trailing / if present
+
+          if [[ "$dir" == "$avoid_file" ]]; then
+            time_debug "Skipping initial restart directory ${dir}"
+            continue
+          fi
+
+          time_debug "Uploading directory ${dir} (start)"
+
+          # For wrfout-like files, extract end date if requested
+          if [[ "$(filetype "$file")" == "out" && ${wrfout_name_end_date} -eq 1 ]]; then
+            edate=$(ncdump -v Times "$file" | tail -2 | head -1 | awk -F\" '{print $2}')
+          fi
+          # Recursive upload for split-output directories
+          post_and_register  --no-bg "$(filetype "$dir")" "$(filedate "$dir")" "$dir" "$edate" "split"
+
+          time_debug "Uploading directory ${dir} (end)"
+        done
+      done
+
+      # Do not run regular file-mode logic for this pattern
+      continue
+    fi
+
+    # --- Default behavior (file-based patterns) ---
+    domains=$(ls ${patt}* 2> /dev/null | sort | awk -F_ '{print $2}' | grep '^d' | sort -r | uniq)
+    for dom in ${domains}; do
+      for file in $(all_but_last ${patt}_${dom}); do
+        edate='NODATE'
+
+        if [[ "${file}" == "${avoid_file}" ]]; then
+          time_debug "Skipping initial restart file ${file}"
+          continue
+        else
+          time_debug "Uploading ${file} (start)"
+
+          # For wrfout-like files, extract end date if requested
+          if [[ "$(filetype "$file")" == "out" && ${wrfout_name_end_date} -eq 1 ]]; then
+            edate=$(ncdump -v Times "$file" | tail -2 | head -1 | awk -F\" '{print $2}')
+          fi
+
+          post_and_register --no-bg "$(filetype "$file")" "$(filedate "$file")" "$file" "$edate" "false"
+
+          # Update restart info for wrfrst d01
+          if [[ "$patt" == "wrfrst" && "$dom" == "d01" ]]; then
+            WRF4G.py Realization set_restart id=${WRF4G_REALIZATION_ID} "$(filedate "$file")"
+          fi
+
+          time_debug "Uploading ${file} (end)"
+        fi
+      done
+    done
+
+  done
+}
+
+
+########################################
+# clean_all
+########################################
+function clean_all(){
+  output=$(WRF4G.py Realization set_cdate id=${WRF4G_REALIZATION_ID} "$(current_date)")
+
+  for patt in ${file_patterns}; do
+
+    # --- Split-mode patterns: work with directories and recursive upload ---
+    if is_split_mode "$patt"; then
+      # Extract domains from directory names
+      domains=$(ls -d ${patt}_* 2>/dev/null \
+                  | sort \
+                  | awk -F_ '{print $2}' \
+                  | grep '^d' \
+                  | sort \
+                  | uniq)
+
+      for dom in ${domains}; do
+        # Loop over ALL directories matching patt_dom*
+        for dir in $(ls -d ${patt}_${dom}* 2>/dev/null); do
+          edate='NODATE'
+          dir=${dir%/}
+
+          if [[ "${dir}" == "${avoid_file}" ]]; then
+            continue
+          fi
+
+          time_debug "Uploading directory ${dir} (start)"
+
+          # Recursive upload for split-output data
+          post_and_register --no-bg "$(filetype "${dir}")" "$(filedate "${dir}")" "${dir}" "$edate" "split"
+
+          # Update restart info for restart files on d01
+          if [[ "$(filetype "${dir}")" == "rst" && "$dom" == "d01" ]]; then
+	    time_debug "Updating restart in realization: ${WRF4G_REALIZATION_ID} $(filedate $dir)"
+            WRF4G.py Realization set_restart id=${WRF4G_REALIZATION_ID} "$(filedate "$dir")"
+          fi
+
+          time_debug "Uploading directory ${dir} (end)"
+        done
+      done
+
+      # Skip regular file-mode logic for this pattern
+      continue
+    fi
+
+    # --- Default behavior (file-based patterns) ---
+    domains=$(ls ${patt}* 2>/dev/null | sort | awk -F_ '{print $2}' | grep '^d' | sort | uniq)
+
+    for dom in ${domains}; do
+      for file in ${patt}_${dom}*; do
+        edate='NODATE'
+
+        if [[ "${file}" == "${avoid_file}" ]]; then
+          continue
+        else
+          time_debug "Uploading ${file} (start)"
+
+          # Extract end date for wrfout-type files if configured
+          if [[ "$(filetype "$file")" == "out" && ${wrfout_name_end_date} -eq 1 ]]; then
+            edate=$(ncdump -v Times "$file" | tail -2 | head -1 | awk -F\" '{print $2}')
+          fi
+
+          post_and_register --no-bg "$(filetype "$file")" "$(filedate "$file")" "$file" "$edate" "false"
+
+          # Update restart info for restart files on d01
+          if [[ "$(filetype "$file")" == "rst" && "$dom" == "d01" ]]; then
+            WRF4G.py Realization set_restart id=${WRF4G_REALIZATION_ID} "$(filedate "$file")"
+          fi
+
+          time_debug "Uploading ${file} (end)"
+        fi
+      done
+    done
+
+  done
+
+  # Upload final time series
+  if [[ -f tslist ]]; then
+    ofile="wrfts_$(date_wrf2iso "${chunk_restart_date}").tar.gz"
+    cd T/ || exit 1
+    tar czf ../"${ofile}" *.TS
+    cd ..
+    register_file -v ts date_not_used "${ofile}"
+  fi
+}
+
+
+###########################   main ###############
+
+case "$io_form_history" in
+  13|14) splitwrfout=true ;;
+  *)     splitwrfout=false ;;
+esac
+
+case "$io_form_restart" in
+  13|14) splitwrfrst=true ;;
+  *)     splitwrfrst=false ;;
+esac
+
+i=0
+while true
+do
+  let i++
+  if test $i -eq 10;then
+     output=$(WRF4G.py Realization set_cdate id=${WRF4G_REALIZATION_ID} $(current_date))
+     i=0
+  fi
+  #if ps aux | awk '$2=='${wrf_pid}'' | grep -q wrf.exe
+  #### Replaced on 16/01/2026 when we should changed the srun command with the mpirun command
+  ### Instead of looking to the job step, now we have to look at the mpi pid
+  ##stattmp=`squeue -h -s -j ${wrf_pid} -o %.8j`
+  ##stat=`echo ${stattmp} | cut -f1 -d " "`
+  grep "MPI_Abort" rsl* > /dev/null
+  err=$?
+  if kill -0 ${wrf_pid}  2>/dev/null && (( err != 0 ))
+  ##if [ $stat == "wrf.exe" ] && (( $err != 0 ))
+  then
+    time_debug "WRF seems to be running"
+    clean_while_running
+  else
+    time_debug "WRF is not running anymore"
+    if (( $err == 0 ))
+    then
+      time_debug "WRF aborted but still running"
+      scancel ${wrf_pid}
+    fi
+    clean_all
+    break
+  fi
+  
+  sleep ${wait_s}
+done

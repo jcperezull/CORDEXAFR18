@@ -1,0 +1,21 @@
+#! /bin/bash
+exe=$1
+ulimit -s unlimited
+prefix=${exe/.exe}
+echo $2 > kk.txt
+echo "***" >> kk.txt
+### Modified 16/01/2026 when srun cannot be used and should be changed by mpirun.
+### Insteead of watching the job step, we should look to the pid of the process
+#srun -mpi=pmi2 -n $2 $1 &
+mpirun -np $2 $1 &
+#test -f ${prefix}.pid || echo "${SLURM_JOB_ID}" > ${prefix}.pid
+#$* &
+#test -f ${prefix}.pid || echo "$!" > ${prefix}.pid
+WRF_MPI_PID=$!
+echo ${WRF_MPI_PID} > ${prefix}.pid
+#ps -ef >> kk.txt
+#echo "***" >> kk.txt
+#squeue -h -s -j ${prefix}.pid -o %.8j >> kk.txt
+#echo "****" >> kk.txt
+#sacct >> kk.txt
+#wait

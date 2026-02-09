@@ -1,0 +1,125 @@
+#! /bin/bash
+#
+# Sample preprocessor in shell.
+
+sformateddate=$1     # initial date to process as YYYY-MM-DD_HH:MM:SS (Ex. 1983-08-27_00:00:00)
+eformateddate=$2     # end date to process
+extdata_path=$3      # Path to the data
+#
+# and creating a directory grbData with grib data for those dates and ready to
+# be linked by 'link_grib.csh grbData/*.grb'
+#
+source wrf_util.sh 
+read iyy imm trash <<< `echo $sformateddate | tr '_T:-' '    '`
+read fyy fmm trash <<< `echo $eformateddate | tr '_T:-' '    '`
+
+#!/bin/bash
+
+# Function: Checks if two months (with their years) are consecutive.
+# If they are consecutive, it executes 'cdo mergetime' and returns 0.
+# If they are in the same month, it returns 0 
+# If they are not consecutive or the end date is earlier, it returns 1 (error).
+# Before returning, the dimension attribute of the variable is added
+#
+# Usage: check_and_merge_time_AOD <start_date> <end_date>
+#
+# Expected date format: YYYY-MM-DD_HH:MM:SS
+# Expected filename prefix: MERRA2_OPPMONTH_wb10.
+# --------------------------------------------------------------------------------------
+check_and_merge_time_AOD() {
+    local sformateddate="$1"
+    local eformateddate="$2"
+    # Base directory for input files
+    # The variable ${extdata_path} must be defined in the calling environment
+    local INPUT_BASE_DIR="${extdata_path}/../MERRAAOD"
+    local OUTPUT_BASE_DIR="../WRFV3/run"
+    #local OUTPUT_BASE_DIR="."
+
+    # Define the fixed prefix and suffix of your files
+    local FILE_PREFIX="AOD_"
+    local FILE_SUFFIX="*.nc"
+
+    # --- 1. Date Conversion to Unix Timestamp Format for calculation ---
+    local s_datetime=$(echo "$sformateddate" | tr '_' ' ')
+    local e_datetime=$(echo "$eformateddate" | tr '_' ' ')
+
+    local s_ym=$(date -d "$s_datetime" +%Y%m)
+    local e_ym=$(date -d "$e_datetime" +%Y%m)
+    local s_ym2=$(date -d "$s_datetime" +%Y-%m)
+    local next_ym=$(date -d "$s_datetime + 1 month" +%Y%m)
+
+    local shhmm="00:00:00"
+
+   # echo "DEBUG: Start Month (YYYYMM): $s_ym"
+   # echo "DEBUG: End Month (YYYYMM): $e_ym"
+   # echo "DEBUG: Expected Next Month: $next_ym"
+
+    # 3.1 Construct INPUT Paths
+    local input_file_start="${INPUT_BASE_DIR}/${FILE_PREFIX}${s_ym}${FILE_SUFFIX}"
+    local input_file_end="${INPUT_BASE_DIR}/${FILE_PREFIX}${e_ym}${FILE_SUFFIX}"
+    
+    # 3.2 Construct OUTPUT Path
+        # Naming the output file based on the start month and placing it in the output directory
+    local output_file="${OUTPUT_BASE_DIR}/${s_ym}_merged.nc"   
+    local output_file="${OUTPUT_BASE_DIR}/AOD_CORDEX.nc"
+
+    # --- 2. Checking Logic ---
+
+    if [[ "$e_ym" < "$s_ym" ]]; then
+        echo "ERROR: The end month/year ($e_ym) is chronologically before the start month/year ($s_ym). Incorrect order."
+        return 1
+
+    elif [[ "$s_ym" == "$e_ym" ]]; then
+        echo "INFO: Start and end months MATCH ($s_ym). No inter-month 'mergetime' needed."
+	ncatted -O -h -a "coordinates",AOD5502D,a,c,"XLONG XLAT XTIME" ${input_file_start} ${output_file}
+        return 0
+
+    # CASE C: The months ARE CONSECUTIVE (includes Dec -> Jan wrap-around)
+    elif [[ "$e_ym" == "$next_ym" ]]; then
+#        echo "INFO: CONSECUTIVE months detected ($s_ym -> $e_ym). Executing cdo mergetime..."
+
+        # --- Execute cdo mergetime ---
+
+        echo "DEBUG: Merging ${input_file_start} and ${input_file_end} into ${output_file}"
+
+        # Execute CDO and fix time
+        cdo mergetime ${input_file_start} ${input_file_end} kk.nc
+	cdo settaxis,${s_ym2}-01,${shhmm},1day kk.nc ${output_file} 
+	rm kk.nc
+	# Add the coordinates needed in WRF. It should be done at the end, because cdo searches the variables XLONG... in the file (don't exist)
+	ncatted -O -h -a "coordinates",AOD5502D,a,c,"XLONG XLAT XTIME" ${input_file_start} ${output_file}
+        local cdo_exit_code=$?
+
+        if [[ $cdo_exit_code -eq 0 ]]; then
+            echo "SUCCESS: cdo mergetime completed. Output: ${output_file}"
+            return 0
+        else
+            echo "ERROR: cdo mergetime failed with exit code $cdo_exit_code."
+            return 1
+        fi
+
+    # CASE D: The months ARE NOT CONSECUTIVE (gap detected)
+    else
+        echo "ERROR: The months ARE NOT CONSECUTIVE. Expected $next_ym but found $e_ym."
+        return 1
+    fi
+}
+
+
+###############################################
+########   MAIN                          ######
+###############################################
+
+echo "Preparing AOD input file"
+
+check_and_merge_time_AOD ${sformateddate} ${eformateddate} 
+
+echo "Linking global data from: ${extdata_path}"
+mkdir -p grbData
+for yearmon in $(get_yearmons $iyy $imm $fyy $fmm) 
+do
+     year=${yearmon:0:4}
+     vcp ${VCPDEBUG} ${extdata_path}/${year}/'*'${yearmon}'*'.grb ln://`pwd`/grbData 
+done
+
+

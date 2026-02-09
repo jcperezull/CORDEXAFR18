@@ -1,0 +1,322 @@
+#!/usr/bin/env python
+#from vcp import *  
+from os import getenv
+from commands import getstatusoutput
+from optparse import OptionParser
+from sys import exit   
+from sys import stderr  
+from re import search
+import datetime
+import sys
+import os
+import re
+import shutil
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vcp import *
+
+RESOURCES_WRF4G_NOT_DEFINED=1
+DATE_BAD_FORMED=2
+TOO_MANY_DATES=3
+
+VALID_RESTART_DISTRIBUTED = [13, 14]
+############### Function to obtain io format of restart files #######
+
+def get_io_form_restart(namelistfile):
+    if not os.path.isfile(namelistfile):
+        raise IOError("namelist.input not found at: %s" % namelistfile)
+
+    in_time_control = False
+    value = None
+
+    # Regex to capture: io_form_restart = 102
+    regex = re.compile(r"io_form_restart\s*=\s*([0-9]+)", re.IGNORECASE)
+
+    with open(namelistfile) as f:
+        for line in f:
+            # Remove comments
+            line = line.split("!")[0].split("#")[0].strip()
+
+            # Detect start of the &time_control section
+            if re.match(r"^\s*&time_control", line, re.IGNORECASE):
+                in_time_control = True
+                continue
+
+            # Detect end of a namelist block
+            if in_time_control and line.startswith("/"):
+                break
+
+            # If we are inside time_control, search for variable
+            if in_time_control:
+                m = regex.search(line)
+                if m:
+                    value = int(m.group(1))
+                    break
+
+    return value if value is not None else False
+
+###########################################################
+
+import os
+import re
+
+def get_nocolons_value(namelistfile):
+    """
+    Reads a WRF namelist.input file and returns True if nocolons = .true. / .t.
+    Returns False if nocolons = .false. / .f. or not present.
+    Looks only inside the &time_control block.
+    """
+
+    if not os.path.isfile(namelistfile):
+        raise IOError("namelist.input not found at: %s" % namelistfile)
+
+    in_time_control = False
+    value = None
+
+    # Matches: nocolons = .true.  or nocolons = .t.  (case-insensitive)
+    regex = re.compile(r'\bnocolons\b.*=\s*\.(true|false|t|f)\.', re.IGNORECASE)
+
+
+    with open(namelistfile) as f:
+        for line in f:
+            # Remove comments
+            line = line.split("!")[0].split("#")[0].strip()
+
+            # Detect start of &time_control
+            if re.match(r"^\s*&time_control", line, re.IGNORECASE):
+                in_time_control = True
+                continue
+
+            # End of namelist section
+            if in_time_control and line.startswith("/"):
+                break
+
+            # Search only inside time_control
+            if in_time_control:
+                m = regex.search(line)
+                if m:
+                    raw = m.group(1).lower().replace(" ", "")
+                    if raw in ("t", "true"):
+                        value = True
+                    elif raw in ("f", "false"):
+                        value = False
+                    break
+        stderr.write("nocolons:%s\n" %value)            
+
+    return value if value is not None else False
+
+###########################################################
+def is_restart_distributed(localdir):
+    """
+    Returns True if io_form_restart is in the list of valid distributed formats.
+    Otherwise returns False.
+    """
+    val = get_io_form_restart(localdir)
+    return val in VALID_RESTART_DISTRIBUTED
+
+## Converts time format from YYYYMMDDThhmmss a YYYY-MM-DD_hh_mm_ss
+def convert_timestamp(ts,namelist):
+    """
+    Converts YYYYMMDDTHHMMSS -> YYYY-MM-DD_HH_MM_SS
+    """
+    if get_nocolons_value(namelist) == False:
+        return "%s-%s-%s_%s:%s:%s" % (ts[0:4], ts[4:6], ts[6:8],
+                                  ts[9:11], ts[11:13], ts[13:15])
+    else:
+        return "%s-%s-%s_%s_%s_%s" % (ts[0:4], ts[4:6], ts[6:8],
+                                  ts[9:11], ts[11:13], ts[13:15])
+
+##############################
+
+
+def copy_rst_dirs_to_localdir(orig_folder, dest_folder, input_ts, namelist,
+                              modulo=5, verbose=False, stderr=sys.stderr):
+    """
+    Copy or move entries (files or directories) named wrfrst_dXX_<timestamp>
+    from orig_folder to dest_folder.
+
+    - timestamp format (input_ts): YYYYMMDDTHHMMSS
+    - The actual names in orig_folder are like: wrfrst_d01_1980-01-09_00_00_00
+    - A counter file 'count.txt' in orig_folder keeps track of how many
+      operations (copy or move) have been done from that folder.
+    - For each matching entry:
+        * The counter is incremented by 1.
+        * If counter % modulo == 0  => entry is COPIED
+        * Otherwise                => entry is MOVED
+
+    Compatible with Python 2.
+    """
+    rstform = "FILE"
+    if is_restart_distributed(namelist):
+        # Convert input timestamp (YYYYMMDDTHHMMSS) to WRF-style timestamp
+        wrf_ts = convert_timestamp(input_ts, namelist)
+        rstform = "DIR"
+    else:
+        wrf_ts = input_ts
+    if verbose:
+        stderr.write("wrf_ts:%s\n" %wrf_ts)
+    # Regex: wrfrst_d01_1980-01-09_00_00_00
+    # Allows optional .nc extension (files) or no extension (directories)
+    pattern = re.compile(r"^wrfrst_d[0-9]{2}_" + re.escape(wrf_ts) + r"(?:\.nc)?$")
+
+
+    # Counter file in origin folder
+    count_file = os.path.join(orig_folder, "count.txt")
+
+    # Read current count from count.txt (default: 0)
+    count = 0
+    if os.path.exists(count_file):
+        try:
+            cf = open(count_file)
+            try:
+                text = cf.read().strip()
+                if text:
+                    count = int(text)
+            finally:
+                cf.close()
+        except (IOError, ValueError):
+            # If anything goes wrong reading/parsing, reset counter to 0
+            count = 0
+
+    # Collect matching entries (files or directories)
+    matching_names = []
+    stderr.write ("%s\n" % os.listdir(orig_folder))
+    for name in os.listdir(orig_folder):
+        src = os.path.join(orig_folder, name)
+
+        # Only process entries that match the name pattern
+        if not pattern.match(name):
+            continue
+
+        matching_names.append(name)
+
+    if not matching_names and verbose:
+        stderr.write("No matching restart entries found in %s\n" % orig_folder)
+
+    # Process each matching entry
+    for name in matching_names:
+        src = os.path.join(orig_folder, name)
+        if rstform == "FILE":
+            pref = name.split("_")[0] + "_" + name.split("_")[1] 
+            name = pref + "_" +  convert_timestamp(name.split("_")[2],namelist)
+        dst = os.path.join(dest_folder, name)
+        stderr.write("source: %s\n" %src)
+        stderr.write("dest:%s\n" %dst)
+        # Increase the global counter for this origin folder
+        ##do_copy = (count % modulo == 0)
+        do_copy = TRUE  # changed to make always th ecopy
+        count += 1
+
+        if do_copy:
+            if verbose:
+                stderr.write("Operation %d (multiple of %d): COPYING %s -> %s\n"
+                             % (count, modulo, src, dst))
+
+            if os.path.isdir(src):
+                # src is a directory
+                if os.path.exists(dst):
+                    # Remove destination directory first (Python 2 safe)
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst)
+                if verbose:
+                    stderr.write("Copied directory %s -> %s\n" % (src, dst))
+            else:
+                # src is a regular file
+                shutil.copy2(src, dst)
+                if verbose:
+                    stderr.write("Copied file %s -> %s\n" % (src, dst))
+
+        else:
+            if verbose:
+                stderr.write("Operation %d: MOVING %s -> %s\n"
+                             % (count, src, dst))
+
+            # shutil.move works for both files and directories.
+            # When dst is a directory, it moves src INTO that directory.
+            # Result: dest_folder/name
+            shutil.move(src, dst)
+
+    # Write updated counter back to count.txt
+    try:
+        cf = open(count_file, "w")
+        try:
+            cf.write(str(count) + "\n")
+        finally:
+            cf.close()
+    except IOError:
+        if verbose:
+            stderr.write("WARNING: could not write counter file %s\n" % count_file)
+
+
+######################################################################
+
+usage="""%prog type date
+
+Example:    %prog rst 1990-01-01_00:00:00 
+            %prog real 1990-01-01_00:00:00
+
+This command needs that the following environment variables have been established: WRF4G_EXPERIMENT, WRF4G_REALIZATION and RESOURCES_WRF4G and LOCALDIR.
+"""
+
+# Check the Arguments
+parser = OptionParser(usage,version="%prog 1.0")
+parser.add_option("-v", "--verbose",action="store_true", dest="verbose", default=False,help="Verbose mode. Explain what is being done")
+(options, args) = parser.parse_args()
+
+verbose=options.verbose
+
+if len(args) == 2 :
+  [ type, date ] = args
+else :
+  parser.error("Incorrect number of arguments")
+  exit(1)
+
+if verbose: stderr.write("donwload file in debug mode.... \n")
+
+# Check that the environment variables has been established and import their values
+env_var={"WRF4G_EXPERIMENT": "" , "WRF4G_REALIZATION": "","RESOURCES_WRF4G": "","LOCALDIR": ""}
+env_var=get_env_vars(env_var)
+exec(open(env_var["RESOURCES_WRF4G"]).read())
+# List all the variables in the script and search WRF4G_BASEPATH
+if not 'WRF4G_BASEPATH' in dir():
+  stderr.write("Error: WRF4G_BASEPATH is not defined\n")
+  exit(1)
+
+stderr.write("WRFGEL(download_file)> START: %s\n" % args)
+
+type_list={
+  "rst" : "restart",
+  "real" : "realout"
+}
+pattern = {
+  "rst" : "wrfrst*" + date + "*" ,
+  "real" : "wrf[lbif]*_d\d\d_" + date + "*"
+} 
+
+###JC. Remove the real functionality and changed the copy_file function for shutil/copy,move
+##   functionality. Restart can be traditional files or directories (adios2)
+
+orig_folder="%s/%s/%s/%s" % (WRF4G_BASEPATH,env_var["WRF4G_EXPERIMENT"],env_var["WRF4G_REALIZATION"],type_list[type])
+orig_c=VCPURL(orig_folder)
+
+namelist=os.path.join(env_var["LOCALDIR"], "WRFV3", "run", "namelist.input")
+copy_rst_dirs_to_localdir(orig_folder, os.getcwd(), date, namelist, verbose=True)
+stderr.write("WRFGEL(download_file)> END: %s\n" % args)
+
+#if is_restart_distributed(namelist):
+#    def copy_rst_dirs_to_localdir(orig_folder, os.getcwd(), date)
+    # Regex: wrfrst_d01_1980-01-09_00_00_00
+#else:
+#    for file in  orig_c.ls(pattern[type]):
+        # file will follow the pattern: wrfrst_d01_19900101T000000Z.nc or wrflowinp_d08_19900101T000000Z.nc
+#        file_c=wrffile(file)
+#        if type == "rst" :
+#            dest=file_c.file_name + file_c.date_wrf()
+#        else: 
+            # From wrflowinp_d08_ we remove the _ at the end
+#            dest=file_c.file_name[:-1]
+        
+#        if verbose: stderr.write("origin: %s destiny: %s \n" % (orig_folder + "/" + file ,dest)) 
+#        output=copy_file( orig_folder + "/" + file ,dest, verbose=verbose)
+#        if verbose: stderr.write(output + "\n")
+    
+#stderr.write("WRFGEL(download_file)> END: %s\n" % args)
